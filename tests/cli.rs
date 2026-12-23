@@ -197,14 +197,6 @@ fn make_game_dir(library: &Path, install_dir: &str) {
     fs::create_dir_all(library.join("steamapps/common").join(install_dir)).unwrap();
 }
 
-fn write_script(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 fn tool() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_stome"));
     command
@@ -256,30 +248,6 @@ fn parse_fields(bytes: &[u8]) -> Vec<Vec<u8>> {
         fields.pop();
     }
     fields
-}
-
-fn wait_for_log_fields(path: &Path, required: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let bytes = log_bytes(path);
-        if bytes.last() == Some(&0) {
-            let fields = parse_fields(&bytes);
-            if required.iter().all(|wanted| fields.contains(wanted)) {
-                return fields;
-            }
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for log fields {:?}; got {:?}",
-                required.iter().map(|field| text(field)).collect::<Vec<_>>(),
-                parse_fields(&bytes)
-                    .iter()
-                    .map(|field| text(field))
-                    .collect::<Vec<_>>()
-            );
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn wait_for_log(path: &Path, expected: &[Vec<u8>]) {
@@ -515,6 +483,22 @@ fn cli_usage_errors_and_runtime_boundaries_use_documented_codes() {
     assert_eq!(code(&missing_appid), 2);
     assert!(text(&missing_appid.stderr).contains("Usage:"));
 
+    for args in [
+        vec!["--client", "launch", "20", "--steam-root"],
+        vec!["launch", "--client", "20", "--steam-root"],
+        vec!["launch", "20", "--client", "--steam-root"],
+        vec!["tui", "--client", "--steam-root"],
+        vec!["list", "--client", "--steam-root"],
+        vec!["login", "--client", "--steam-root"],
+    ] {
+        clear_log(&fx.log);
+        let output = tool().args(&args).arg(&fx.root).output().unwrap();
+        assert_eq!(code(&output), 2, "args: {args:?}");
+        assert!(text(&output.stderr).contains("Usage:"), "args: {args:?}");
+        assert!(output.stdout.is_empty(), "args: {args:?}");
+        assert!(log_bytes(&fx.log).is_empty(), "args: {args:?}");
+    }
+
     let not_installed = tool()
         .args(["launch", "999", "--steam-root"])
         .arg(&fx.root)
@@ -563,7 +547,7 @@ fn help_and_version_write_stdout_and_exit_zero() {
     assert!(help.stderr.is_empty());
     let help_text = text(&help.stdout);
     assert!(help_text.contains("Usage:"));
-    for command in ["tui", "login", "list", "launch", "--client", "--steam-root", "--version"] {
+    for command in ["tui", "login", "list", "launch", "--steam-root", "--version"] {
         assert!(help_text.contains(command), "help missing {command}");
     }
 
@@ -673,7 +657,10 @@ fn login_and_launch_follow_running_client_state() {
     let login_out = text(&login.stdout);
     assert!(login_out.contains(&format!("root: {}", fx.root.display())));
     assert!(login_out.contains(&format!("home: {}", home.display())));
-    wait_for_log(&fx.log, &[home_bytes.clone()]);
+    wait_for_log(
+        &fx.log,
+        &[home_bytes.clone(), b"-silent".to_vec()],
+    );
 
     // login --account passes -login <name>.
     clear_log(&fx.log);
@@ -687,6 +674,7 @@ fn login_and_launch_follow_running_client_state() {
         &fx.log,
         &[
             home_bytes.clone(),
+            b"-silent".to_vec(),
             b"-login".to_vec(),
             b"tester".to_vec(),
         ],
@@ -710,17 +698,6 @@ fn login_and_launch_follow_running_client_state() {
         .unwrap();
     assert_eq!(code(&bad_account), 2);
     assert!(text(&bad_account.stderr).contains("Usage:"));
-    assert!(log_bytes(&fx.log).is_empty());
-
-    // launch without a matching running client does not spawn anything.
-    clear_log(&fx.log);
-    let no_client_launch = tool()
-        .args(["launch", "20", "--client", "--steam-root"])
-        .arg(&fx.root)
-        .output()
-        .unwrap();
-    assert_eq!(code(&no_client_launch), 1);
-    assert!(text(&no_client_launch.stderr).contains("stome login"));
     assert!(log_bytes(&fx.log).is_empty());
 
     let not_installed = tool()
@@ -768,7 +745,7 @@ fn login_and_launch_follow_running_client_state() {
     // launch forwards -applaunch <appid> to the stub and leaves the client alive.
     clear_log(&fx.log);
     let launch = tool()
-        .args(["launch", "20", "--client", "--steam-root"])
+        .args(["launch", "20", "--steam-root"])
         .arg(&fx.root)
         .output()
         .unwrap();
@@ -791,6 +768,79 @@ fn login_and_launch_follow_running_client_state() {
 }
 
 #[test]
+fn launch_starts_silent_client_then_applaunch() {
+    struct PidGuard(u32);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .arg("-9")
+                .arg(self.0.to_string())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Path::new(&format!("/proc/{}", self.0)).exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    let fx = Fixture::new();
+    let home = fx.root.join("home");
+    let home_bytes = home.as_os_str().as_bytes().to_vec();
+
+    let runtime = fx.root.join("steamrt64");
+    fs::create_dir_all(&runtime).unwrap();
+    let fake_client = runtime.join("steam");
+    fs::copy("/bin/sleep", &fake_client).unwrap();
+    fs::set_permissions(&fake_client, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pid_path = fx.root.join("client.pid");
+    let script = format!(
+        "#!/bin/sh\n{{\n  printf '%s\\0' \"$HOME\"\n  for a in \"$@\"; do printf '%s\\0' \"$a\"; done\n}} >> {}\nif [ \"$1\" = \"-silent\" ]; then\n  {} 30 </dev/null >/dev/null 2>&1 &\n  echo $! > {}\nfi\n",
+        shell_quote(&fx.log.to_string_lossy()),
+        shell_quote(&fake_client.to_string_lossy()),
+        shell_quote(&pid_path.to_string_lossy())
+    );
+    fs::write(fx.root.join("steam.sh"), script).unwrap();
+    fs::set_permissions(fx.root.join("steam.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    clear_log(&fx.log);
+    let launch = tool()
+        .args(["launch", "20", "--steam-root"])
+        .arg(&fx.root)
+        .output()
+        .unwrap();
+    assert_eq!(code(&launch), 0, "stderr: {}", text(&launch.stderr));
+    assert!(launch.stderr.is_empty(), "stderr: {}", text(&launch.stderr));
+    assert!(launch.stdout.is_empty());
+    wait_for_log(
+        &fx.log,
+        &[
+            home_bytes.clone(),
+            b"-silent".to_vec(),
+            home_bytes,
+            b"-applaunch".to_vec(),
+            b"20".to_vec(),
+        ],
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pid = loop {
+        if let Ok(contents) = fs::read_to_string(&pid_path)
+            && let Ok(pid) = contents.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fake client pid file {}",
+            pid_path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard = PidGuard(pid);
+}
+
+#[test]
 fn unreadable_root_steamapps_is_a_runtime_error() {
     let temp = TempDir::new("unreadable-steamapps");
     let root = temp.path().join("Root");
@@ -807,186 +857,4 @@ fn unreadable_root_steamapps_is_a_runtime_error() {
     fs::set_permissions(root.join("steamapps"), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(code(&output), 1);
     assert!(text(&output.stderr).starts_with("stome:"));
-}
-
-#[test]
-fn direct_launch_native_runs_game_entry_without_client() {
-    let temp = TempDir::new("direct-native");
-    let root = temp.path().join("Root");
-    let steam_log = temp.path().join("steam.log");
-    create_steam_root(&root, Some(&steam_log));
-    let root = fs::canonicalize(root).unwrap();
-    write_manifest(&root, 60, 60, "NativeGame", 4, "NativeGame", 1024);
-    make_game_dir(&root, "NativeGame");
-    let game_dir = root.join("steamapps/common/NativeGame");
-    let game_log = temp.path().join("native.log");
-    let script = format!(
-        "#!/bin/sh\n{{\n  printf 'CWD=%s\\0' \"$(pwd -P)\"\n  printf 'ARGC=%s\\0' \"$#\"\n  for a in \"$@\"; do printf 'ARG=%s\\0' \"$a\"; done\n}} > '{}'\n",
-        shell_quote(&game_log.to_string_lossy())
-    );
-    write_script(&game_dir.join("start.sh"), &script);
-
-    let output = tool()
-        .args(["launch", "60", "--steam-root"])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert_eq!(code(&output), 0, "stderr: {}", text(&output.stderr));
-    assert!(output.stdout.is_empty());
-
-    wait_for_log(
-        &game_log,
-        &[
-            format!("CWD={}", game_dir.display()).into_bytes(),
-            b"ARGC=0".to_vec(),
-        ],
-    );
-    thread::sleep(Duration::from_millis(50));
-    assert!(
-        log_bytes(&steam_log).is_empty(),
-        "steam.sh should not be invoked for direct launch"
-    );
-}
-
-#[test]
-fn direct_launch_windows_uses_runtime_and_proton() {
-    let temp = TempDir::new("direct-windows");
-    let root = temp.path().join("Root");
-    let steam_log = temp.path().join("steam.log");
-    create_steam_root(&root, Some(&steam_log));
-    let root = fs::canonicalize(root).unwrap();
-    write_manifest(&root, 61, 61, "WinGame", 4, "WinGame", 1024);
-    make_game_dir(&root, "WinGame");
-    let exe = root.join("steamapps/common/WinGame/Game.exe");
-    fs::write(&exe, b"MZ").unwrap();
-    let runtime = root.join("steamapps/common/SteamLinuxRuntime_4/_v2-entry-point");
-    let proton = root.join("steamapps/common/Proton - Experimental/proton");
-    let argv_log = temp.path().join("runtime-argv.log");
-    let env_log = temp.path().join("runtime-env.log");
-    let runtime_script = format!(
-        "#!/bin/sh\n{{\n  for a in \"$@\"; do printf '%s\\0' \"$a\"; done\n}} > '{}'\n{{\n  printf 'STEAM_COMPAT_CLIENT_INSTALL_PATH=%s\\0' \"${{STEAM_COMPAT_CLIENT_INSTALL_PATH-}}\"\n  printf 'STEAM_COMPAT_DATA_PATH=%s\\0' \"${{STEAM_COMPAT_DATA_PATH-}}\"\n  printf 'STEAM_COMPAT_APP_ID=%s\\0' \"${{STEAM_COMPAT_APP_ID-}}\"\n  printf 'SteamAppId=%s\\0' \"${{SteamAppId-}}\"\n  printf 'SteamGameId=%s\\0' \"${{SteamGameId-}}\"\n  printf 'STEAM_COMPAT_MOUNTS=%s\\0' \"${{STEAM_COMPAT_MOUNTS-}}\"\n}} > '{}'\n",
-        shell_quote(&argv_log.to_string_lossy()),
-        shell_quote(&env_log.to_string_lossy())
-    );
-    write_script(&runtime, &runtime_script);
-    write_script(&proton, "#!/bin/sh\nexit 0\n");
-
-    let output = tool()
-        .args(["launch", "61", "--steam-root"])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert_eq!(code(&output), 0, "stderr: {}", text(&output.stderr));
-    assert!(output.stdout.is_empty());
-
-    wait_for_log(
-        &argv_log,
-        &[
-            b"--verb=waitforexitandrun".to_vec(),
-            b"--".to_vec(),
-            proton.as_os_str().as_bytes().to_vec(),
-            b"waitforexitandrun".to_vec(),
-            exe.as_os_str().as_bytes().to_vec(),
-        ],
-    );
-    let prefix = root.join("steamapps/compatdata/61");
-    let fields = wait_for_log_fields(
-        &env_log,
-        &[
-            format!("STEAM_COMPAT_CLIENT_INSTALL_PATH={}", root.display()).into_bytes(),
-            format!("STEAM_COMPAT_DATA_PATH={}", prefix.display()).into_bytes(),
-            b"STEAM_COMPAT_APP_ID=61".to_vec(),
-            b"SteamAppId=61".to_vec(),
-            b"SteamGameId=61".to_vec(),
-        ],
-    );
-    let mounts = fields
-        .iter()
-        .find(|field| field.starts_with(b"STEAM_COMPAT_MOUNTS="))
-        .expect("missing STEAM_COMPAT_MOUNTS");
-    let mount_list = &mounts[b"STEAM_COMPAT_MOUNTS=".len()..];
-    assert!(
-        mount_list
-            .split(|byte| *byte == b':')
-            .any(|part| part == root.as_os_str().as_bytes()),
-        "mounts should include root: {}",
-        text(mounts)
-    );
-    assert!(prefix.is_dir(), "compatdata base directory should be created");
-    thread::sleep(Duration::from_millis(50));
-    assert!(
-        log_bytes(&steam_log).is_empty(),
-        "steam.sh should not be invoked for direct launch"
-    );
-}
-
-#[test]
-fn direct_launch_failures_and_client_placement() {
-    let temp = TempDir::new("direct-failures");
-    let root = temp.path().join("Root");
-    let steam_log = temp.path().join("steam.log");
-    create_steam_root(&root, Some(&steam_log));
-    let root = fs::canonicalize(root).unwrap();
-
-    // Missing game directory executables.
-    write_manifest(&root, 63, 63, "EmptyGame", 4, "EmptyGame", 1024);
-    make_game_dir(&root, "EmptyGame");
-    let missing_exec = tool()
-        .args(["launch", "63", "--steam-root"])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert_eq!(code(&missing_exec), 1);
-    assert!(text(&missing_exec.stderr).starts_with("stome:"));
-    assert!(text(&missing_exec.stderr).contains("no clientless launch target"));
-    assert!(log_bytes(&steam_log).is_empty());
-
-    // Windows game without runtime.
-    write_manifest(&root, 62, 62, "WinNoRuntime", 4, "WinNoRuntime", 1024);
-    make_game_dir(&root, "WinNoRuntime");
-    fs::write(root.join("steamapps/common/WinNoRuntime/Game.exe"), b"MZ").unwrap();
-    let no_runtime = tool()
-        .args(["launch", "62", "--steam-root"])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert_eq!(code(&no_runtime), 1);
-    assert!(text(&no_runtime.stderr).starts_with("stome:"));
-    assert!(text(&no_runtime.stderr).contains("Steam Linux Runtime 4.0"));
-    assert!(log_bytes(&steam_log).is_empty());
-
-    // Windows game with runtime but without Proton.
-    write_manifest(&root, 64, 64, "WinNoProton", 4, "WinNoProton", 1024);
-    make_game_dir(&root, "WinNoProton");
-    fs::write(root.join("steamapps/common/WinNoProton/Game.exe"), b"MZ").unwrap();
-    write_script(
-        &root.join("steamapps/common/SteamLinuxRuntime_4/_v2-entry-point"),
-        "#!/bin/sh\nexit 0\n",
-    );
-    let no_proton = tool()
-        .args(["launch", "64", "--steam-root"])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert_eq!(code(&no_proton), 1);
-    assert!(text(&no_proton.stderr).starts_with("stome:"));
-    assert!(text(&no_proton.stderr).contains("no installed Proton tool"));
-    assert!(log_bytes(&steam_log).is_empty());
-
-    for args in [
-        vec!["--client", "launch", "63", "--steam-root"],
-        vec!["tui", "--client", "--steam-root"],
-        vec!["list", "--client", "--steam-root"],
-        vec!["login", "--client", "--steam-root"],
-    ] {
-        let output = tool()
-            .args(&args)
-            .arg(&root)
-            .output()
-            .unwrap();
-        assert_eq!(code(&output), 2, "args: {args:?}");
-        assert!(text(&output.stderr).contains("Usage:"), "args: {args:?}");
-        assert!(output.stdout.is_empty());
-    }
-    assert!(log_bytes(&steam_log).is_empty());
 }

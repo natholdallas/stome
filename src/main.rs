@@ -1,4 +1,3 @@
-mod launch;
 mod library;
 mod steam;
 mod tui;
@@ -15,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "Usage:\n  stome tui [--steam-root <path>]\n  stome login [--account <name>] [--steam-root <path>]\n  stome list [--json] [--steam-root <path>]\n  stome launch <appid> [--client] [--steam-root <path>]\n  stome --help\n  stome --version\n";
+const USAGE: &str = "Usage:\n  stome tui [--steam-root <path>]\n  stome login [--account <name>] [--steam-root <path>]\n  stome list [--json] [--steam-root <path>]\n  stome launch <appid> [--steam-root <path>]\n  stome --help\n  stome --version\n";
 const VERSION: &str = concat!("stome ", env!("CARGO_PKG_VERSION"), "\n");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +40,6 @@ enum Command {
     },
     Launch {
         appid: u32,
-        client: bool,
         steam_root: Option<PathBuf>,
     },
     Help,
@@ -67,11 +65,7 @@ fn run() -> i32 {
             account,
             steam_root,
         } => run_login(account, steam_root),
-        Command::Launch {
-            appid,
-            client,
-            steam_root,
-        } => run_launch(appid, client, steam_root),
+        Command::Launch { appid, steam_root } => run_launch(appid, steam_root),
         Command::Tui { steam_root } => run_tui_command(steam_root),
     }
 }
@@ -93,7 +87,6 @@ fn parse_command(raw: Vec<OsString>) -> Result<Command, String> {
     let mut subcommand: Option<Subcommand> = None;
     let mut account: Option<OsString> = None;
     let mut json = false;
-    let mut client = false;
     let mut positional: Vec<OsString> = Vec::new();
     let mut index = 0;
 
@@ -158,10 +151,7 @@ fn parse_command(raw: Vec<OsString>) -> Result<Command, String> {
                 }
             }
             Some(Subcommand::Launch) => {
-                if arg == OsStr::new("--client") {
-                    client = true;
-                    index += 1;
-                } else if arg.as_os_str().as_encoded_bytes().starts_with(b"-") {
+                if arg.as_os_str().as_encoded_bytes().starts_with(b"-") {
                     return Err(format!(
                         "unknown option for launch: {}",
                         arg.to_string_lossy()
@@ -193,11 +183,7 @@ fn parse_command(raw: Vec<OsString>) -> Result<Command, String> {
                 return Err("launch requires <appid>".to_string());
             };
             let appid = parse_appid(raw_appid)?;
-            Ok(Command::Launch {
-                appid,
-                client,
-                steam_root,
-            })
+            Ok(Command::Launch { appid, steam_root })
         }
     }
 }
@@ -323,7 +309,7 @@ fn run_login(account: Option<OsString>, steam_root: Option<PathBuf>) -> i32 {
     }
 }
 
-fn run_launch(appid: u32, client: bool, steam_root: Option<PathBuf>) -> i32 {
+fn run_launch(appid: u32, steam_root: Option<PathBuf>) -> i32 {
     let explicit = selected_explicit_root(steam_root);
     let (install, _clients) = match discover_with_clients(explicit.as_deref()) {
         Ok(found) => found,
@@ -336,18 +322,9 @@ fn run_launch(appid: u32, client: bool, steam_root: Option<PathBuf>) -> i32 {
             return 1;
         }
     };
-    let Some(game) = games.iter().find(|game| game.appid == appid) else {
+    if !games.iter().any(|game| game.appid == appid) {
         report_error(&format!("game {appid} is not installed"));
         return 1;
-    };
-    if !client {
-        return match launch::launch_direct(&install, game) {
-            Ok(()) => 0,
-            Err(error) => {
-                report_error(&error.to_string());
-                1
-            }
-        };
     }
     let clients = scan_clients();
     match launch_request(&install, appid, &clients) {

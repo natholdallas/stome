@@ -1,7 +1,7 @@
 use crate::library::{format_size, scan_games, Game, ScanError};
-use crate::launch::launch_direct;
 use crate::steam::{
-    Install, LoginOutcome, client_running, last_user, login_request, scan_clients,
+    Install, LoginOutcome, client_running, last_user, launch_request, login_request,
+    scan_clients,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
@@ -383,8 +383,9 @@ impl App {
         };
         let clients = scan_clients();
         self.running = client_running(&self.install, &clients);
-        match launch_direct(&self.install, &game) {
+        match launch_request(&self.install, game.appid, &clients) {
             Ok(()) => {
+                self.running = true;
                 self.message =
                     Some(format!("Launch requested: {} ({}).", game.name, game.appid));
             }

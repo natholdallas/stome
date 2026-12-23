@@ -98,21 +98,6 @@ pub fn scan_games(root: &Path) -> Result<Vec<Game>, ScanError> {
     Ok(games)
 }
 
-pub fn library_roots(root: &Path) -> Result<Vec<PathBuf>, ScanError> {
-    let root = fs::canonicalize(root).map_err(|source| ScanError::RootUnresolvable {
-        path: root.to_path_buf(),
-        source,
-    })?;
-    let root_steamapps = root.join("steamapps");
-    fs::read_dir(&root_steamapps).map_err(|source| ScanError::SteamAppsUnreadable {
-        path: root_steamapps.clone(),
-        source,
-    })?;
-    let mut roots = vec![root.clone()];
-    roots.extend(extra_library_roots(&root, &root_steamapps));
-    Ok(roots)
-}
-
 fn extra_library_roots(root: &Path, root_steamapps: &Path) -> Vec<PathBuf> {
     let folders = fs::read(root_steamapps.join("libraryfolders.vdf"))
         .ok()

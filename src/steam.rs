@@ -10,10 +10,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const SCRIPT_LIMIT: u64 = 64 * 1024;
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+const CLIENT_START_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Install {
@@ -65,7 +69,7 @@ pub enum SteamError {
     NotFound,
     HomeUnavailable(PathBuf),
     SpawnFailed { path: PathBuf, source: io::Error },
-    NotRunning,
+    StartTimeout,
 }
 
 impl fmt::Display for SteamError {
@@ -85,8 +89,8 @@ impl fmt::Display for SteamError {
             Self::SpawnFailed { path, source } => {
                 write!(f, "failed to launch '{}': {source}", path.display())
             }
-            Self::NotRunning => {
-                f.write_str("Steam is not running for this installation; run 'stome login' first")
+            Self::StartTimeout => {
+                f.write_str("Steam did not start in time; run 'stome login' first")
             }
         }
     }
@@ -338,7 +342,8 @@ pub fn login_request(
     if client_running(install, clients) {
         return Ok(LoginOutcome::AlreadyRunning);
     }
-    let mut args: Vec<OsString> = Vec::new();
+    let mut args: Vec<OsString> = Vec::with_capacity(3);
+    args.push(OsString::from("-silent"));
     if let Some(account) = account {
         args.push(OsString::from("-login"));
         args.push(OsString::from(account));
@@ -347,13 +352,38 @@ pub fn login_request(
     Ok(LoginOutcome::Started)
 }
 
+fn wait_for_client(
+    install: &Install,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut scan: impl FnMut() -> Vec<ClientInfo>,
+) -> Result<(), SteamError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if client_running(install, &scan()) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(SteamError::StartTimeout);
+        }
+        thread::sleep(poll_interval.min(deadline - now));
+    }
+}
+
 pub fn launch_request(
     install: &Install,
     appid: u32,
     clients: &[ClientInfo],
 ) -> Result<(), SteamError> {
     if !client_running(install, clients) {
-        return Err(SteamError::NotRunning);
+        spawn_client(install, &[OsString::from("-silent")])?;
+        wait_for_client(
+            install,
+            CLIENT_START_TIMEOUT,
+            CLIENT_POLL_INTERVAL,
+            scan_clients,
+        )?;
     }
     let args = [
         OsString::from("-applaunch"),
@@ -1572,6 +1602,49 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn wait_for_client_accepts_client_from_scanner() {
+        let install = Install {
+            root: PathBuf::from("/steam-root"),
+            home: PathBuf::from("/steam-home"),
+        };
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_for_client(
+            &install,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Vec::new()
+                } else {
+                    vec![ClientInfo {
+                        root: PathBuf::from("/steam-root"),
+                        home: PathBuf::from("/steam-home"),
+                        started: 1,
+                    }]
+                }
+            },
+        );
+        assert!(result.is_ok());
+        assert!(calls.get() >= 2);
+    }
+
+    #[test]
+    fn wait_for_client_times_out() {
+        let install = Install {
+            root: PathBuf::from("/steam-root"),
+            home: PathBuf::from("/steam-home"),
+        };
+        let result = wait_for_client(
+            &install,
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+            Vec::new,
+        );
+        assert!(matches!(result, Err(SteamError::StartTimeout)));
     }
 
     #[test]
